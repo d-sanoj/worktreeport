@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). The hash scheme (`worktreeport/1`) is part of the
 public contract: changing the port a given worktree receives requires a major version.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-03
 
 ### Added
 - `get_worktree_port()`: deterministic SHA-256 based port per git worktree, with `base_port`,
