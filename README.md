@@ -3,8 +3,8 @@
 **A stable dev-server port for every git worktree (and clone). Zero dependencies, one import.**
 
 [![tests](https://github.com/d-sanoj/worktreeport/actions/workflows/test.yml/badge.svg)](https://github.com/d-sanoj/worktreeport/actions/workflows/test.yml)
-[![PyPI](https://img.shields.io/pypi/v/worktreeport.svg)](https://pypi.org/project/worktreeport/)
-[![Python](https://img.shields.io/pypi/pyversions/worktreeport.svg)](https://pypi.org/project/worktreeport/)
+[![PyPI](https://img.shields.io/pypi/v/worktreeport.svg?cacheSeconds=300&v=1)](https://pypi.org/project/worktreeport/)
+[![Python](https://img.shields.io/pypi/pyversions/worktreeport.svg?cacheSeconds=300&v=1)](https://pypi.org/project/worktreeport/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 You use `git worktree` (or several clones) to work on two branches at once, run `uvicorn` or
