@@ -385,6 +385,9 @@ when its git directory disappears).
   address is only seen if you pass `host=`.
 - On macOS and Windows, process lookup shells out to `lsof` / `netstat`; if they are unavailable you
   still get running/idle, but no PID.
+- CI currently runs on Linux only. The macOS and Windows code paths (path normalization, `lsof`,
+  `netstat`, case folding) are unit-tested with simulated input but have **not** been verified on
+  real macOS/Windows machines yet; the test suite itself still needs porting there.
 - It does not start servers, proxy traffic or edit your config files (except what you redirect to a
   file yourself).
 
