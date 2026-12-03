@@ -1,0 +1,7 @@
+python 3.13.18
+cached  get_worktree_port (linked)   :      9.4 us
+cached  get_worktree_port (main)     :      7.8 us
+cached  get_worktree_port key=branch :     16.6 us
+cold    (one git rev-parse)          :   2737.6 us
+cold    (use_git=False, file parse)  :     55.1 us
+list_worktree_ports (22 worktrees)   :   5275.3 us
