@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -22,9 +24,17 @@ from ._core import (
     worktree_port_info,
     worktree_status,
 )
+from ._stop import (
+    FAILED,
+    SURVIVED,
+    WOULD_STOP,
+    StoppedProcess,
+    stop_all_worktree_ports,
+    stop_worktree_port,
+)
 from .errors import WorktreeportError
 
-_COMMANDS = ("port", "list", "status", "env", "run")
+_COMMANDS = ("port", "list", "status", "env", "run", "stop")
 _VALUE_OPTIONS = {
     "--base",
     "-b",
@@ -137,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="With no command, 'port' is assumed.  Example: PORT=$(worktreeport) npm run dev",
     )
     parser.add_argument("--version", action="version", version=f"worktreeport {__version__}")
-    sub = parser.add_subparsers(dest="command", metavar="{port,list,status,env,run}")
+    sub = parser.add_subparsers(dest="command", metavar="{port,list,status,env,run,stop}")
 
     port = sub.add_parser("port", help="print this worktree's port (default)")
     _common(port, names=True)
@@ -218,6 +228,37 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="variable for the default port (default PORT); named ports use NAME_<NAME>",
     )
+    stop = sub.add_parser(
+        "stop",
+        help="stop the server(s) listening on this worktree's port",
+        epilog="Only processes you own whose working directory is inside the worktree are "
+        "stopped (see README, 'Stopping servers').",
+    )
+    _common(stop, names=True)
+    stop.add_argument("--all", action="store_true", help="every worktree of this repository")
+    stop.add_argument(
+        "--dry-run", action="store_true", help="show what would be stopped; do nothing"
+    )
+    stop.add_argument(
+        "--force",
+        action="store_true",
+        help="SIGKILL / taskkill /F whatever is still running after --timeout",
+    )
+    stop.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    stop.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        metavar="SECONDS",
+        help="how long to wait for a graceful exit (default 5)",
+    )
+    stop.add_argument(
+        "--allow-foreign",
+        action="store_true",
+        help="DANGEROUS: also stop processes you do not own or that run outside the "
+        "worktree (PID 1, this shell and its parents stay protected)",
+    )
+    stop.add_argument("--json", action="store_true", help="machine-readable output")
     return parser
 
 
@@ -245,7 +286,24 @@ def _fail(message: str, code: int = EXIT_ERROR) -> int:
     return code
 
 
+def _configure_stdio() -> None:
+    """Make output byte-identical everywhere: LF newlines, never crash on odd characters.
+
+    On Windows ``print`` would emit CRLF, which breaks ``PORT=$(worktreeport)`` and
+    ``eval "$(worktreeport env --export)"`` in POSIX shells (Git Bash, MSYS, WSL),
+    and a legacy console code page would raise on non-ASCII worktree paths.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            with contextlib.suppress(OSError, ValueError):  # detached / odd streams
+                reconfigure(
+                    newline="\n" if stream is sys.stdout else None, errors="backslashreplace"
+                )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_stdio()
     parser = build_parser()
     raw = sys.argv[1:] if argv is None else list(argv)
     command_args: list[str] = []
@@ -275,6 +333,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_status(ns, base, opts)
         if ns.command == "env":
             return _cmd_env(ns, base, opts)
+        if ns.command == "stop":
+            return _cmd_stop(ns, base, opts)
         if ns.command == "run":
             if not command_args:
                 parser.error("run needs a command: worktreeport run [options] -- COMMAND [ARGS...]")
@@ -379,6 +439,11 @@ def _cmd_run(ns: argparse.Namespace, base: int, opts: dict[str, Any], command: l
     env.update({var: str(value) for var, value in _env_pairs(ns.env_name, info.port, info.named)})
     sys.stdout.flush()
     sys.stderr.flush()
+    if os.name != "posix":
+        # CreateProcess does not apply PATHEXT: resolve "npm" to "npm.cmd" ourselves.
+        resolved = shutil.which(argv[0], path=env.get("PATH"))
+        if resolved:
+            argv[0] = resolved
     try:
         if os.name == "posix":
             os.execvpe(argv[0], argv, env)  # noqa: S606 - replaces this process; never returns
@@ -436,6 +501,98 @@ def _cmd_list(ns: argparse.Namespace, base: int, opts: dict[str, Any]) -> int:
     if collisions and ns.fail_on_collision:
         return EXIT_COLLISION
     return EXIT_OK
+
+
+# --------------------------------------------------------------------- stop
+
+
+def _stop_call(
+    ns: argparse.Namespace, base: int, opts: dict[str, Any], dry_run: bool
+) -> list[StoppedProcess]:
+    common = {
+        "base_port": base,
+        "span": opts["span"],
+        "key": opts["key"],
+        "salt": opts["salt"],
+        "skip_unsafe": opts["skip_unsafe"],
+        "main": opts["main"],
+        "require_git": opts["require_git"],
+        "use_git": opts["use_git"],
+        "timeout": ns.timeout,
+        "force": ns.force,
+        "dry_run": dry_run,
+        "only_owned": not ns.allow_foreign,
+    }
+    if ns.all:
+        return stop_all_worktree_ports(opts["path"], names=ns.names, **common)
+    if not ns.names:
+        return stop_worktree_port(opts["path"], **common)
+    results: list[StoppedProcess] = []
+    for name in ns.names:
+        results.extend(stop_worktree_port(opts["path"], name=name, **common))
+    return results
+
+
+def render_stop(rows: list[StoppedProcess]) -> str:
+    """Aligned table of :class:`StoppedProcess` results."""
+    header = ("PORT", "PID", "PROCESS", "OUTCOME", "WORKTREE / NOTE")
+    table = []
+    for r in rows:
+        note = _short(r.worktree) + (f"  ({r.detail})" if r.detail else "")
+        label = r.outcome + ("" if r.role == "listener" else " (related)")
+        table.append(
+            (str(r.port), str(r.pid) if r.pid is not None else "?", r.name or "-", label, note)
+        )
+    widths = [max(len(header[i]), *(len(t[i]) for t in table)) for i in range(4)]
+    lines = ["  ".join(header[i].ljust(widths[i]) for i in range(4)) + "  " + header[4]]
+    lines += ["  ".join(t[i].ljust(widths[i]) for i in range(4)) + "  " + t[4] for t in table]
+    return "\n".join(lines)
+
+
+def _cmd_stop(ns: argparse.Namespace, base: int, opts: dict[str, Any]) -> int:
+    plan = _stop_call(ns, base, opts, dry_run=True)
+    to_stop = [r for r in plan if r.outcome == WOULD_STOP]
+
+    def show(rows: list[StoppedProcess]) -> None:
+        if ns.json:
+            print(json.dumps([r._asdict() for r in rows], indent=2))
+        elif rows:
+            print(render_stop(rows))
+        else:
+            print("nothing is listening on the worktree's port(s)")
+
+    if ns.dry_run or not to_stop:
+        show(plan)
+        return EXIT_OK
+    if not ns.yes:
+        if not (sys.stdin and sys.stdin.isatty()):
+            show(plan)
+            return _fail(
+                f"refusing to stop {len(to_stop)} process(es) without --yes "
+                "(no terminal to ask); use --dry-run to preview",
+                EXIT_USAGE,
+            )
+        print(render_stop(plan), file=sys.stderr)
+        print(f"Stop {len(to_stop)} process(es)? [y/N] ", end="", file=sys.stderr, flush=True)
+        answer = sys.stdin.readline()
+        if answer == "":  # EOF: e.g. NUL on Windows reports isatty() == True
+            print(file=sys.stderr)
+            return _fail(
+                f"refusing to stop {len(to_stop)} process(es) without --yes (no input)", EXIT_USAGE
+            )
+        if answer.strip().lower() not in ("y", "yes"):
+            print("aborted", file=sys.stderr)
+            return EXIT_ERROR
+    results = _stop_call(ns, base, opts, dry_run=False)
+    show(results)
+    bad = [r for r in results if r.outcome in (SURVIVED, FAILED)]
+    if bad and not ns.json:
+        print(
+            "worktreeport: some processes are still running"
+            + ("" if ns.force else " (try --force)"),
+            file=sys.stderr,
+        )
+    return EXIT_ERROR if bad else EXIT_OK
 
 
 # ------------------------------------------------------------------- status

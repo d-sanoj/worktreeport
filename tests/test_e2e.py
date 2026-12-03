@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from conftest import GitRunner
-from helpers import BIN, cli_env, http_get, serve
+from helpers import BIN, SERVER, cli_env, http_get, serve, server_argv
 from worktreeport import get_worktree_port, list_worktree_ports
 
 BASE, SPAN = 24000, 4000
@@ -27,7 +27,7 @@ def add_wt(git: GitRunner, repo: Path, tmp_path: Path, name: str, *extra: str) -
 
 
 def http_server(port: int) -> list[str]:
-    return [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"]
+    return server_argv(port)
 
 
 def mark(wt: Path, text: str) -> None:
@@ -97,7 +97,7 @@ def test_env_var_injection_via_shell_substitution(
     b = add_wt(git, repo, tmp_path, "shell-b")
     cmd = (
         f"PORT=$(worktreeport port --base {BASE} --span {SPAN}); "
-        f'exec python -m http.server "$PORT" --bind 127.0.0.1'
+        f'exec "{Path(sys.executable).as_posix()}" "{SERVER.as_posix()}" "$PORT"'
     )
     pa = get_worktree_port(BASE, span=SPAN, path=a)
     pb = get_worktree_port(BASE, span=SPAN, path=b)
@@ -117,7 +117,7 @@ def test_run_subcommand_starts_servers_in_two_worktrees(
     mark(a, "RA")
     mark(b, "RB")
     base = ["worktreeport", "run", "--base", str(BASE), "--span", str(SPAN), "--", sys.executable]
-    argv = [*base, "-m", "http.server", "{port}", "--bind", "127.0.0.1"]
+    argv = [*base, str(SERVER), "{port}"]
     pa = get_worktree_port(BASE, span=SPAN, path=a)
     pb = get_worktree_port(BASE, span=SPAN, path=b)
     with serve(argv, pa, a), serve(argv, pb, b):
@@ -134,10 +134,23 @@ def test_status_sees_both_running_worktrees_via_cli(
     pb = get_worktree_port(BASE, span=SPAN, path=b)
     with serve(http_server(pa), pa, a), serve(http_server(pb), pb, b):
         out = subprocess.run(
-            [sys.executable, "-m", "worktreeport", "status", "--json", "--base", str(BASE),
-             "--span", str(SPAN)],
-            cwd=a, env=cli_env(), capture_output=True, text=True, check=True,
-        ).stdout  # fmt: skip
+            [
+                sys.executable,
+                "-m",
+                "worktreeport",
+                "status",
+                "--json",
+                "--base",
+                str(BASE),
+                "--span",
+                str(SPAN),
+            ],
+            cwd=a,
+            env=cli_env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
     rows = {Path(r["path"]).name: r for r in json.loads(out)}
     assert rows["st-a"]["listening"]
     assert rows["st-b"]["listening"]
@@ -148,7 +161,11 @@ def test_status_sees_both_running_worktrees_via_cli(
 def test_flask_servers_in_two_worktrees(repo: Path, git: GitRunner, tmp_path: Path) -> None:
     pytest.importorskip("flask")
     app = (
-        "import os\nfrom flask import Flask\napp = Flask(__name__)\n"
+        "import os, socket\n"
+        # http.server (used by werkzeug) calls getfqdn() while binding, which can block for
+        # minutes on CI runners with slow reverse DNS (macOS). Not what is being tested here.
+        "socket.getfqdn = lambda name='': 'localhost'\n"
+        "from flask import Flask\napp = Flask(__name__)\n"
         "@app.get('/')\ndef index():\n    return os.path.basename(os.getcwd())\n"
         "app.run(port=int(os.environ['PORT']))\n"
     )
@@ -178,9 +195,22 @@ def test_uvicorn_servers_in_two_worktrees(repo: Path, git: GitRunner, tmp_path: 
         (w / "asgi.py").write_text(app)
     ports = [get_worktree_port(BASE, span=SPAN, path=w) for w in wts]
     argv = [
-        "worktreeport", "run", "--base", str(BASE), "--span", str(SPAN), "--",
-        sys.executable, "-m", "uvicorn", "asgi:app", "--port", "{port}", "--host", "127.0.0.1",
-    ]  # fmt: skip
+        "worktreeport",
+        "run",
+        "--base",
+        str(BASE),
+        "--span",
+        str(SPAN),
+        "--",
+        sys.executable,
+        "-m",
+        "uvicorn",
+        "asgi:app",
+        "--port",
+        "{port}",
+        "--host",
+        "127.0.0.1",
+    ]
     with serve(argv, ports[0], wts[0]), serve(argv, ports[1], wts[1]):
         assert http_get(ports[0]) == "uv-a"
         assert http_get(ports[1]) == "uv-b"
@@ -204,7 +234,7 @@ def test_node_http_server_with_port_env(repo: Path, git: GitRunner, tmp_path: Pa
         assert http_get(ports[1]) == "node-b"
 
 
-@pytest.mark.skipif(NPM is None or SH is None, reason="npm / sh not installed")
+@pytest.mark.skipif(NPM is None, reason="npm not installed")
 def test_npm_run_dev_vite_style(repo: Path, git: GitRunner, tmp_path: Path) -> None:
     """`PORT=$(worktreeport) npm run dev` and a vite-like `--port` flag via `run`."""
     server = (
@@ -222,12 +252,26 @@ def test_npm_run_dev_vite_style(repo: Path, git: GitRunner, tmp_path: Path) -> N
     for w in wts:
         (w / "dev-server.js").write_text(server)
         (w / "package.json").write_text(json.dumps(pkg))
-    assert SH is not None
-    one = f"PORT=$(worktreeport --base {BASE} --span {SPAN}) exec npm run dev --silent"
-    with serve([SH, "-c", one], ports[0], wts[0]):
-        assert http_get(ports[0]) == f"vite-ish {ports[0]}"
-    argv = ["worktreeport", "run", "--base", str(BASE), "--span", str(SPAN), "--", "npm", "run", "dev:flag",
-            "--silent", "--", "{port}"]  # fmt: skip
+    if os.name == "posix":  # `sh` on Windows (Git Bash) has a different PATH/quoting model
+        assert SH is not None
+        one = f"PORT=$(worktreeport --base {BASE} --span {SPAN}); export PORT; exec npm run dev --silent"
+        with serve([SH, "-c", one], ports[0], wts[0]):
+            assert http_get(ports[0]) == f"vite-ish {ports[0]}"
+    argv = [
+        "worktreeport",
+        "run",
+        "--base",
+        str(BASE),
+        "--span",
+        str(SPAN),
+        "--",
+        "npm",
+        "run",
+        "dev:flag",
+        "--silent",
+        "--",
+        "{port}",
+    ]
     with serve(argv, ports[1], wts[1]):
         assert http_get(ports[1]) == f"vite-ish {ports[1]}"
 
@@ -249,10 +293,26 @@ def test_monorepo_subdirectories_share_the_worktree_port(
     assert len({default, web_port, api_port}) == 3
     # and from a service directory via the CLI, the whole set comes out consistently
     out = subprocess.run(
-        [sys.executable, "-m", "worktreeport", "env", "-n", "web", "-n", "api", "--base", str(BASE),
-         "--span", str(SPAN)],
-        cwd=api, env=cli_env(), capture_output=True, text=True, check=True,
-    ).stdout  # fmt: skip
+        [
+            sys.executable,
+            "-m",
+            "worktreeport",
+            "env",
+            "-n",
+            "web",
+            "-n",
+            "api",
+            "--base",
+            str(BASE),
+            "--span",
+            str(SPAN),
+        ],
+        cwd=api,
+        env=cli_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
     assert out.split() == [f"PORT={default}", f"PORT_API={api_port}", f"PORT_WEB={web_port}"]
 
 
@@ -295,8 +355,12 @@ def test_path_with_spaces_and_unicode_serves(repo: Path, git: GitRunner, tmp_pat
     port = get_worktree_port(BASE, span=SPAN, path=wt)
     out = subprocess.run(
         [sys.executable, "-m", "worktreeport", "--base", str(BASE), "--span", str(SPAN)],
-        cwd=wt, env=cli_env(), capture_output=True, text=True, check=True,
-    ).stdout  # fmt: skip
+        cwd=wt,
+        env=cli_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
     assert int(out) == port
     rows = list_worktree_ports(BASE, span=SPAN, path=wt, warn=False)
     assert any(e.path.endswith("ünï 日本") and e.port == port for e in rows)
@@ -304,9 +368,23 @@ def test_path_with_spaces_and_unicode_serves(repo: Path, git: GitRunner, tmp_pat
         assert http_get(port, "/whoami.txt") == "unicode"
     # env output survives spaces too
     envout = subprocess.run(
-        [sys.executable, "-m", "worktreeport", "env", "--dotenv", "--base", str(BASE), "--span", str(SPAN)],
-        cwd=wt, env=cli_env(), capture_output=True, text=True, check=True,
-    ).stdout  # fmt: skip
+        [
+            sys.executable,
+            "-m",
+            "worktreeport",
+            "env",
+            "--dotenv",
+            "--base",
+            str(BASE),
+            "--span",
+            str(SPAN),
+        ],
+        cwd=wt,
+        env=cli_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
     assert f"PORT={port}" in envout.splitlines()
 
 
@@ -319,9 +397,11 @@ def test_git_hook_like_minimal_environment(repo: Path, git: GitRunner, tmp_path:
     hooks_dir = repo / ".git" / "hooks"
     hooks_dir.mkdir(exist_ok=True)
     hook = hooks_dir / "post-commit"
+    exe = Path(sys.executable).as_posix()
+    out_posix = out_file.as_posix()
     hook.write_text(
-        f"#!/bin/sh\n{sys.executable} -m worktreeport --base {BASE} --span {SPAN} > {out_file}\n"
-        f'echo "GIT_DIR=$GIT_DIR" >> {out_file}.env\n'
+        f'#!/bin/sh\n"{exe}" -m worktreeport --base {BASE} --span {SPAN} > "{out_posix}"\n'
+        f'echo "GIT_DIR=$GIT_DIR" >> "{out_posix}.env"\n'
     )
     hook.chmod(0o755)
     (wt / "f.txt").write_text("x")
@@ -364,7 +444,10 @@ def test_minimal_environment_without_home_or_path_git(repo: Path) -> None:
             "-C",
             str(repo),
         ],
-        env={"PATH": "/nonexistent"},
+        env={
+            "PATH": "/nonexistent",
+            **({"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}),
+        },
         capture_output=True,
         text=True,
         check=True,
@@ -379,7 +462,13 @@ def test_list_shows_running_collision_free_layout_for_many_worktrees(
         add_wt(git, repo, tmp_path, f"many-{n}")
     entries = list_worktree_ports(BASE, span=SPAN, path=repo, warn=False)
     assert len(entries) == 13
-    assert len({e.port for e in entries}) == 13  # 12 draws from 4000 slots: ~1.6% chance otherwise
+    # Random temp paths: a genuine hash collision happens in ~1.6% of runs, so assert that the
+    # report is *consistent* instead of that no collision occurs.
+    counts: dict[int, int] = {}
+    for e in entries:
+        counts[e.port] = counts.get(e.port, 0) + 1
+    assert all(BASE <= e.port < BASE + SPAN for e in entries)
+    assert all(bool(e.collides_with) == (counts[e.port] > 1) for e in entries)
 
 
 def test_dev_script_wrapper_scenario(repo: Path, git: GitRunner, tmp_path: Path) -> None:

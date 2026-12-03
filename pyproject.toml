@@ -64,6 +64,7 @@ packages = ["src/worktreeport"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+faulthandler_timeout = 300
 markers = ["slow: slower statistical / benchmark tests"]
 filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
 

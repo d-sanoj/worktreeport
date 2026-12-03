@@ -51,6 +51,7 @@ $ worktreeport run -- uvicorn app:app --port {port}
 
 - [Install](#install) - [Python API](#python-api) - [Command line](#command-line)
 - [Named ports](#named-ports-api-web-db) - [Status view](#status-which-worktree-is-running)
+- [Stopping servers](#stopping-servers)
 - [Recipes](#recipes) - [How it works](#how-it-works)
 - [Determinism and collisions (honest math)](#determinism-and-collisions-the-honest-version)
 - [Compared with existing tools](#compared-with-existing-tools) - [FAQ](#faq) - [Limitations](#limitations)
@@ -100,6 +101,8 @@ Also:
   **Opt-in; breaks determinism** (the answer depends on what else is running) and is racy.
 - `worktree_port_info(...)`: the port plus root, kind (`main`/`linked`/`submodule`/`bare`/`plain`),
   branch, and what was hashed.
+- `stop_worktree_port(path=None, *, name=None, timeout=5.0, force=True, dry_run=False, only_owned=True, ...)`
+  and `stop_all_worktree_ports(...)`: see [Stopping servers](#stopping-servers).
 - `is_port_free(port, host=None)`, `find_listeners(ports)`, `collision_probability(n, slots)`.
 
 ## Command line
@@ -114,6 +117,7 @@ from `WORKTREEPORT_BASE`, `WORKTREEPORT_SPAN`, `WORKTREEPORT_SALT`.
 | `worktreeport env` | `PORT=...` lines. `--export` (`export PORT=...`, for `eval`), `--dotenv` (for `.env`/docker compose; adds a comment header), `--json`, `--name` (repeatable), `--env-name`. |
 | `worktreeport run -- CMD...` | Run `CMD` with `PORT` set and `{port}` / `{port:name}` substituted in its arguments. `{{port}}` is a literal `{port}`. |
 | `worktreeport status` | Table of every worktree: branch, port, running/idle, PID and process. `--json`, `--watch [SECONDS]`, `--color`. |
+| `worktreeport stop` | Stop the server(s) on this worktree's port (`--all`, `-n NAME`, `--dry-run`, `--force`, `--yes`, `--json`, `--timeout`). See [Stopping servers](#stopping-servers). |
 | `worktreeport list` | Every worktree and its port. `--json`, `--fail-on-collision` (exit 3). |
 
 Exit codes: `0` ok, `1` runtime error, `2` bad arguments, `3` collision with `--fail-on-collision`,
@@ -170,8 +174,68 @@ WORKTREE                  BRANCH     PORT  STATE    PID/PROCESS
   unknown PID. A busy port owned by a process you may not inspect shows `running` with
   `? (not visible)`.
 - The process shown is whatever owns the port, which might not be a process from that worktree
-  (that is exactly the collision you want to notice). Live detection has been exercised on Linux;
-  the macOS and Windows parsers are unit-tested against sample output.
+  (that is exactly the collision you want to notice). Live detection is exercised against real
+  servers on Linux, macOS and Windows in CI.
+
+## Stopping servers
+
+"Port 8165 is already in use" is usually your own dev server from a worktree you forgot about.
+
+```console
+$ worktreeport stop --dry-run          # what would be stopped?
+PORT  PID    PROCESS  OUTCOME     WORKTREE / NOTE
+8165  41872  node     would_stop  ~/src/app-feature-x
+$ worktreeport stop                    # asks first (or pass --yes)
+$ worktreeport stop --all --yes        # every worktree of this repository
+$ worktreeport stop -n api             # the named port "api" of this worktree
+```
+
+```python
+from worktreeport import stop_worktree_port, stop_all_worktree_ports
+
+for r in stop_worktree_port(
+    dry_run=True
+):  # StoppedProcess(pid, port, name, cmdline, outcome, worktree, role, detail)
+    print(r.pid, r.name, r.outcome)
+stop_worktree_port(timeout=5, force=True)  # [] when nothing listens - never an error
+```
+
+**It is deliberately conservative.** A process is only stopped when *all* of these hold:
+
+1. it listens on this worktree's port (the port is computed, never guessed),
+2. it belongs to **you** (same user), and
+3. its working directory, or that of one of its parent processes, is **inside this worktree**.
+
+Anything else on that port (another user's process, a Docker proxy, a server started from a
+different directory) is reported as `skipped_foreign` and left running. PID 1, the `worktreeport`
+process itself and **every one of its ancestors** (your shell, your terminal) are never touched,
+even with `--allow-foreign` / `only_owned=False`. A process group that contains `worktreeport` or
+one of its ancestors is never expanded.
+
+**How.** `SIGTERM` (Windows: `taskkill` without `/F`), wait up to `--timeout` seconds (default 5),
+then, with `--force` (library default `force=True`; the CLI asks you to opt in), `SIGKILL`
+(`taskkill /F /T`). Without force, a process that ignores the request is reported as `survived`
+and the exit code is `1`.
+
+**Reload-style servers** (`nodemon`, `flask --debug`, `uvicorn --reload`, `npm run dev` ->
+`node`): the process holding the socket is a *child* of a supervisor that would respawn it. The
+listener's descendants and the other members of its process group that pass the same checks are
+stopped too, supervisors first, and shown with role `related`. If the port is occupied again
+after the stop (something respawned it), the result says so in `detail`.
+
+| outcome | meaning |
+| --- | --- |
+| `terminated` / `killed` | exited after the polite request / had to be force-killed |
+| `would_stop` | `--dry-run`: nothing was signalled |
+| `skipped_foreign` | not yours, not from this worktree, or the owner is not visible to you |
+| `skipped_protected` | PID 1, this process or one of its ancestors |
+| `survived` / `failed` | still running (no force) / could not be signalled or ignored a force kill |
+
+Platform notes: Linux reads `/proc`; macOS uses `lsof` and `ps`; Windows uses the Win32 API (via
+`ctypes`) and `taskkill`. Windows has no process groups, so only the listener and its descendants
+are stopped (not a supervisor that merely started it), and console servers do not receive a
+graceful request at all, so they are ended by the force step (`--force`). `stop` only ever acts on
+ports this tool computed for the worktree; it never scans for or kills "everything on the machine".
 
 ## Recipes
 
@@ -385,9 +449,13 @@ when its git directory disappears).
   address is only seen if you pass `host=`.
 - On macOS and Windows, process lookup shells out to `lsof` / `netstat`; if they are unavailable you
   still get running/idle, but no PID.
-- CI currently runs on Linux only. The macOS and Windows code paths (path normalization, `lsof`,
-  `netstat`, case folding) are unit-tested with simulated input but have **not** been verified on
-  real macOS/Windows machines yet; the test suite itself still needs porting there.
+- CI runs the full test suite on Linux (Python 3.9-3.13), macOS (3.9, 3.13) and Windows (3.9,
+  3.13), with real servers in real linked worktrees. Python 3.10-3.12 are tested on Linux only.
+  On Windows, 10 tests are skipped with an explicit reason: two filesystem-case tests that need
+  POSIX permissions, and eight `stop` tests that need POSIX signals or process groups
+  (SIGTERM-vs-SIGKILL semantics, supervisor/child groups).
+- On Windows, `stop` ends a console server with `taskkill /F` (needs `--force` on the CLI); it
+  cannot stop a supervisor that merely launched the server, because Windows has no process groups.
 - It does not start servers, proxy traffic or edit your config files (except what you redirect to a
   file yourself).
 

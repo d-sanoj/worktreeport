@@ -26,4 +26,8 @@ public contract: changing the port a given worktree receives requires a major ve
 - `find_free_port()` and `is_port_free()` (opt-in; documented as breaking determinism).
 - CLI: `worktreeport [port]`, `env` (`--export`, `--dotenv`, `--json`), `run -- CMD {port}`,
   `status` (`--json`, `--watch`), `list` (`--json`, `--fail-on-collision`).
+- `stop_worktree_port()`, `stop_all_worktree_ports()` and `worktreeport stop` (`--all`, `-n`,
+  `--dry-run`, `--force`, `--yes`, `--json`, `--timeout`): stop the servers on a worktree's port,
+  only processes you own that run inside that worktree, never PID 1, the caller or its ancestors;
+  reload-style supervisor/child servers are handled; graceful first, then force.
 - Typed (`py.typed`), zero runtime dependencies, Python 3.9 - 3.13.

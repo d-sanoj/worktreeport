@@ -70,7 +70,8 @@ def test_env_plain_export_dotenv_json(wt: Path) -> None:
 
 
 def test_export_is_eval_able_in_a_shell(wt: Path) -> None:
-    script = f'eval "$({sys.executable} -m worktreeport env --export -n api {" ".join(OPTS)})"; echo $PORT $PORT_API'
+    exe = Path(sys.executable).as_posix()
+    script = f'eval "$("{exe}" -m worktreeport env --export -n api {" ".join(OPTS)})"; echo $PORT $PORT_API'
     out = subprocess.run(
         ["sh", "-c", script], cwd=wt, env=cli_env(), capture_output=True, text=True, check=True
     ).stdout.split()

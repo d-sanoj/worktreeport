@@ -18,7 +18,8 @@ import sys
 from collections.abc import Iterable
 from typing import NamedTuple, Optional
 
-from ._probe import is_port_free
+from ._probe import is_port_busy
+from ._procs import describe, win_command_line
 
 
 class Listener(NamedTuple):
@@ -104,19 +105,6 @@ def _inode_owners(inodes: set[int]) -> dict[int, int]:
     return owners
 
 
-def _proc_info(pid: int) -> tuple[Optional[str], Optional[str]]:
-    comm = _read(f"/proc/{pid}/comm")
-    raw = _read(f"/proc/{pid}/cmdline")
-    cmd = " ".join(raw.split("\0")).strip() if raw else None
-    name = comm.strip() if comm else None
-    # comm is the *thread* name (node reports "MainThread", long names are cut at
-    # 15 chars); argv[0] is what a person would call the program.
-    argv0 = os.path.basename(raw.split("\0", 1)[0]).rstrip(":") if raw else ""
-    if argv0:
-        name = argv0
-    return name, (cmd or None)
-
-
 def _linux(ports: set[int]) -> Optional[dict[int, Listener]]:
     tables = [_read("/proc/net/tcp"), _read("/proc/net/tcp6")]
     if tables[0] is None and tables[1] is None:
@@ -134,7 +122,7 @@ def _linux(ports: set[int]) -> Optional[dict[int, Listener]]:
         if pid is None:
             result[port] = _UNKNOWN
         else:
-            name, cmd = _proc_info(pid)
+            name, cmd = describe(pid)
             result[port] = Listener(pid, name, cmd)
     return result
 
@@ -198,16 +186,19 @@ def parse_netstat(text: str, wanted: set[int]) -> dict[int, int]:
 
 
 def _windows(ports: set[int]) -> Optional[dict[int, Listener]]:
-    out = _run(["netstat", "-ano", "-p", "TCP"])
+    out = _run(["netstat", "-ano", "-p", "TCP"])  # IPv4 only: IPv6 needs "-p TCPv6"
     if out is None:
         return None
+    out6 = _run(["netstat", "-ano", "-p", "TCPv6"])
+    if out6:
+        out += "\n" + out6
     result: dict[int, Listener] = {}
     for port, pid in parse_netstat(out, ports).items():
         name = None
         task = _run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"])
         if task and task.startswith('"'):
             name = task.split('","')[0].strip('"')
-        result[port] = Listener(pid, name, None)
+        result[port] = Listener(pid, name, win_command_line(pid))
     return result
 
 
@@ -235,6 +226,6 @@ def find_listeners(ports: Iterable[int]) -> dict[int, Listener]:
         return found  # /proc is authoritative
     result = dict(found or {})
     for port in wanted - result.keys():  # tool missing, or listener we may not see
-        if not is_port_free(port):
+        if is_port_busy(port):
             result[port] = _UNKNOWN
     return result

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from conftest import GitRunner
-from helpers import cli_env, serve
+from helpers import cli_env, serve, server_argv
 from worktreeport import find_listeners, get_worktree_port, worktree_status
 from worktreeport._cli import render_status
 from worktreeport._listeners import parse_lsof, parse_netstat, parse_proc_net_tcp
@@ -22,10 +22,6 @@ def add_wt(git: GitRunner, repo: Path, tmp_path: Path, name: str, *extra: str) -
     wt = tmp_path / name
     git(repo, "worktree", "add", "-q", *extra, str(wt), *([] if extra else ["-b", name]))
     return wt
-
-
-def server_argv(port: int) -> list[str]:
-    return [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"]
 
 
 def test_all_idle(repo: Path, git: GitRunner, tmp_path: Path) -> None:
@@ -54,10 +50,10 @@ def test_detects_real_servers_in_two_worktrees(repo: Path, git: GitRunner, tmp_p
         assert rows["alpha"].listening
         assert rows["alpha"].pid == proc_a.pid
         assert rows["alpha"].process is not None
-        assert rows["alpha"].process.startswith("python")
+        assert rows["alpha"].process.lower().startswith("python")
         assert rows["alpha"].cmdline is not None
         assert str(pa) in rows["alpha"].cmdline
-        assert "http.server" in rows["alpha"].cmdline
+        assert "_server.py" in rows["alpha"].cmdline
         assert rows["beta"].listening
         assert rows["beta"].current
         assert not rows["proj"].listening  # the main checkout runs nothing
@@ -191,7 +187,7 @@ def test_render_status_table(repo: Path, git: GitRunner, tmp_path: Path) -> None
     assert lines[1].lstrip().startswith("*")  # current worktree marked
     assert "idle" in lines[1]
     assert "running" in lines[2]
-    assert "python" in lines[2]
+    assert "python" in lines[2].lower()
     assert "* = current worktree" in out
     colored = render_status(worktree_status(BASE, span=SPAN, path=repo), color=True)
     assert "\033[" in colored

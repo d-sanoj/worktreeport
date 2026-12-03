@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+import sysconfig
 import time
 import urllib.request
 from collections.abc import Iterator, Sequence
@@ -14,12 +15,19 @@ from contextlib import contextmanager
 from pathlib import Path
 
 BIN = Path(sys.executable).parent
+SERVER = Path(__file__).with_name("_server.py")
+
+
+def server_argv(port: int, *extra: str) -> list[str]:
+    """Command line of the test server (see ``_server.py``)."""
+    return [sys.executable, str(SERVER), str(port), *extra]
 
 
 def cli_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Environment where ``worktreeport`` resolves to this interpreter's console script."""
     env = dict(os.environ)
-    env["PATH"] = f"{BIN}{os.pathsep}{env.get('PATH', '')}"
+    scripts = sysconfig.get_path("scripts")
+    env["PATH"] = os.pathsep.join([str(BIN), scripts, env.get("PATH", "")])
     env.update(extra or {})
     return env
 

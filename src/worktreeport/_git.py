@@ -323,7 +323,7 @@ def _parse_porcelain(data: str, sep: str) -> list[WorktreeRecord]:
                 branch = branch[len("refs/heads/") :]
             records.append(
                 WorktreeRecord(
-                    path=cur["worktree"],
+                    path=os.path.normpath(cur["worktree"]),
                     head=cur.get("HEAD"),
                     branch=branch,
                     detached="detached" in cur,
@@ -362,9 +362,12 @@ def _list_via_files(info: RepoInfo) -> list[WorktreeRecord]:
     records: list[WorktreeRecord] = []
     bare = _is_bare_config(common)
     if bare:
-        records.append(WorktreeRecord(common, None, None, False, True, False, False))
+        records.append(
+            WorktreeRecord(os.path.normpath(common), None, None, False, True, False, False)
+        )
     else:
         main_path = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+        main_path = os.path.normpath(main_path)
         branch, commit = read_head(common, common)
         records.append(
             WorktreeRecord(main_path, commit, branch, branch is None, False, False, False)
@@ -379,7 +382,7 @@ def _list_via_files(info: RepoInfo) -> list[WorktreeRecord]:
         pointer = _read_text(os.path.join(admin, "gitdir"))
         if pointer is None:
             continue
-        path = os.path.dirname(pointer.strip())
+        path = os.path.normpath(os.path.dirname(pointer.strip()))
         branch, commit = read_head(admin, common)
         records.append(
             WorktreeRecord(

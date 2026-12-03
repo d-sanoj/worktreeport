@@ -77,6 +77,7 @@ def test_relative_gitfile_pointer(repo: Path, git: GitRunner, tmp_path: Path) ->
     admin = next((repo / ".git" / "worktrees").iterdir())
     import os
 
+    (wt / ".git").unlink()  # may be read-only/hidden on Windows: replace, do not overwrite
     (wt / ".git").write_text(f"gitdir: {os.path.relpath(admin, wt)}\n")
     for use_git in (True, False):
         clear_cache()

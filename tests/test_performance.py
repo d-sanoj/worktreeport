@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -46,7 +47,9 @@ def test_cold_call_is_one_subprocess(repo: Path) -> None:
         clear_cache()
         get_worktree_port(path=repo)
 
-    assert best_median_us(cold, rounds=3, iters=30) < 25_000  # one `git rev-parse`
+    assert best_median_us(cold, rounds=3, iters=30) < (
+        25_000 if sys.platform.startswith("linux") else 400_000
+    )  # one `git rev-parse`
 
 
 @pytest.mark.slow
@@ -61,7 +64,6 @@ def test_list_with_many_worktrees(repo: Path, git: GitRunner, tmp_path: Path) ->
 
 def test_import_time_is_small() -> None:
     import subprocess
-    import sys
 
     out = subprocess.run(
         [sys.executable, "-X", "importtime", "-c", "import worktreeport"],
@@ -70,4 +72,5 @@ def test_import_time_is_small() -> None:
         check=True,
     ).stderr
     total_us = int(out.strip().splitlines()[-1].split("|")[1])
-    assert total_us < 60_000, out  # generous: dominated by stdlib (subprocess, socket)
+    limit = 60_000 if sys.platform.startswith("linux") else 300_000
+    assert total_us < limit, out  # generous: dominated by stdlib (subprocess, socket)

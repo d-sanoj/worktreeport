@@ -162,7 +162,7 @@ def test_version_and_help() -> None:
         text=True,
         check=False,
     )
-    assert "{port,list,status,env,run}" in r.stdout
+    assert "{port,list,status,env,run,stop}" in r.stdout
 
 
 def test_main_in_process(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -173,6 +173,6 @@ def test_main_in_process(repo: Path, capsys: pytest.CaptureFixture[str]) -> None
 def test_console_script_is_installed() -> None:
     import shutil
 
-    from helpers import BIN
+    from helpers import cli_env
 
-    assert shutil.which("worktreeport", path=str(BIN)) is not None
+    assert shutil.which("worktreeport", path=cli_env()["PATH"]) is not None
